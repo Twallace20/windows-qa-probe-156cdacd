@@ -1,0 +1,61 @@
+name: Disposable Windows system QA
+on:
+  push:
+    paths:
+      - .github/workflows/windows-probe.yml
+permissions: {}
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Verify disposable Windows system transactions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'HOSTED_WINDOWS_REQUIRED' }
+          if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -ne $true) { throw 'ADMIN_REQUIRED' }
+          function Assert($ok,$why) { if (!$ok) { throw $why } }
+          function Invoke-Probe([bool]$interrupt) {
+            $name = 'DisposableQa' + [guid]::NewGuid().ToString('N')
+            $dir = Join-Path $env:RUNNER_TEMP $name
+            $reg = "HKCU:\Software\$name"
+            $svcReg = "HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+            $file = Join-Path $dir 'payload.txt'
+            $bin = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+            Assert ((!(Test-Path -LiteralPath $dir)) -and (!(Test-Path -LiteralPath $reg)) -and (!(Test-Path -LiteralPath $svcReg)) -and (!(Get-Service -Name $name -ErrorAction SilentlyContinue))) 'BASELINE_COLLISION'
+            $observed = $false
+            try {
+              New-Item -ItemType Directory -Path $dir | Out-Null
+              [IO.File]::WriteAllText($file,'qa')
+              New-Item -Path $reg | Out-Null
+              New-ItemProperty -LiteralPath $reg -Name Value -Value 'qa' -PropertyType String | Out-Null
+              Assert (([IO.File]::ReadAllText($file) -ceq 'qa') -and ((Get-ItemPropertyValue -LiteralPath $reg -Name Value) -ceq 'qa')) 'FILE_OR_REGISTRY_DRIFT'
+              if ($interrupt) {
+                Assert (!(Test-Path -LiteralPath $svcReg)) 'UNEXPECTED_SERVICE'
+                $observed = $true
+              } else {
+                New-Service -Name $name -BinaryPathName $bin -StartupType Disabled | Out-Null
+                $s = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'"
+                $r = Get-ItemProperty -LiteralPath $svcReg
+                Assert ($s -and $s.State -eq 'Stopped' -and $s.StartMode -eq 'Disabled' -and $r.Start -eq 4 -and $r.Type -eq 16 -and $r.ImagePath -eq $bin) 'ACTUAL_SERVICE_CONFIGURATION_DRIFT'
+                $observed = $true
+              }
+            } finally {
+              if ((Test-Path -LiteralPath $svcReg) -or (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
+                & $sc delete $name | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'SERVICE_DELETE_FAILED' }
+              }
+              if (Test-Path -LiteralPath $reg) { Remove-Item -LiteralPath $reg -Recurse -Force }
+              if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+              if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir }
+            }
+            for ($i=0; $i -lt 20 -and ((Test-Path -LiteralPath $svcReg) -or (Get-Service -Name $name -ErrorAction SilentlyContinue)); $i++) { Start-Sleep -Milliseconds 250 }
+            Assert ($observed -and (!(Test-Path -LiteralPath $dir)) -and (!(Test-Path -LiteralPath $reg)) -and (!(Test-Path -LiteralPath $svcReg)) -and (!(Get-Service -Name $name -ErrorAction SilentlyContinue))) 'CLEANUP_FAILED'
+            [ordered]@{scenario=$(if($interrupt){'interrupted-before-service'}else{'apply-and-cleanup'});actualWindowsObservation=$true;cleanupPassed=$true;serviceStarted=$false}
+          }
+          $a = Invoke-Probe $false
+          $b = Invoke-Probe $true
+          $os = Get-CimInstance Win32_OperatingSystem
+          [ordered]@{status='DISPOSABLE_WINDOWS_PROBE_PASS';runner=$env:RUNNER_ENVIRONMENT;os=$os.Caption;architecture=$env:PROCESSOR_ARCHITECTURE;commit=$env:GITHUB_SHA;cases=@($a,$b);cleanClientProof=$false;privateProjectCodeUsed=$false;vmRetirementAuthorized=$false} | ConvertTo-Json -Depth 5 -Compress
