@@ -1,4 +1,4 @@
-version: '1.0.{build}'
+version: '1.1.{build}'
 image: Visual Studio 2022
 branches:
   only:
@@ -9,50 +9,28 @@ build_script:
   - pwsh: |
       $ErrorActionPreference = 'Stop'
       if ($env:APPVEYOR -ne 'True' -or $env:APPVEYOR_URL.TrimEnd('/') -ne 'https://ci.appveyor.com' -or $env:APPVEYOR_BUILD_WORKER_IMAGE -ne 'Visual Studio 2022' -or $env:OS -ne 'Windows_NT') { throw 'APPVEYOR_HOSTED_WINDOWS_REQUIRED' }
-      if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -ne $true) { throw 'ADMIN_REQUIRED' }
-      function Assert($ok,$why) { if (!$ok) { throw $why } }
-      function Invoke-Probe([bool]$interrupt) {
-        $name = 'DisposableQa' + [guid]::NewGuid().ToString('N')
-        $dir = Join-Path ([IO.Path]::GetTempPath()) $name
-        $reg = "HKCU:\Software\$name"
-        $svcReg = "HKLM:\SYSTEM\CurrentControlSet\Services\$name"
-        $file = Join-Path $dir 'payload.txt'
-        $bin = Join-Path $env:SystemRoot 'System32\cmd.exe'
-        $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
-        Assert ((!(Test-Path -LiteralPath $dir)) -and (!(Test-Path -LiteralPath $reg)) -and (!(Test-Path -LiteralPath $svcReg)) -and (!(Get-Service -Name $name -ErrorAction SilentlyContinue))) 'BASELINE_COLLISION'
-        $observed = $false
+      $where = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+      if (!(Test-Path -LiteralPath $where -PathType Leaf)) { throw 'VSWHERE_MISSING' }
+      $vs = & $where -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      if ($LASTEXITCODE -ne 0 -or @($vs).Count -ne 1 -or [string]::IsNullOrWhiteSpace($vs)) { throw 'MSVC_NOT_FOUND' }
+      $source = Join-Path $env:APPVEYOR_BUILD_FOLDER 'native-compiler-probe.c'
+      $batch = Join-Path $env:APPVEYOR_BUILD_FOLDER 'native-compiler-probe.cmd'
+      $dir = Join-Path ([IO.Path]::GetTempPath()) ('NativeCompilerProbe-'+[guid]::NewGuid().ToString('N'))
+      New-Item -ItemType Directory -Path $dir | Out-Null
+      try {
+        Push-Location -LiteralPath $dir
         try {
-          New-Item -ItemType Directory -Path $dir | Out-Null
-          [IO.File]::WriteAllText($file,'qa')
-          New-Item -Path $reg | Out-Null
-          New-ItemProperty -LiteralPath $reg -Name Value -Value 'qa' -PropertyType String | Out-Null
-          Assert (([IO.File]::ReadAllText($file) -ceq 'qa') -and ((Get-ItemPropertyValue -LiteralPath $reg -Name Value) -ceq 'qa')) 'FILE_OR_REGISTRY_DRIFT'
-          if ($interrupt) {
-            Assert (!(Test-Path -LiteralPath $svcReg)) 'UNEXPECTED_SERVICE'
-            $observed = $true
-          } else {
-            New-Service -Name $name -BinaryPathName $bin -StartupType Disabled | Out-Null
-            $s = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'"
-            $r = Get-ItemProperty -LiteralPath $svcReg
-            Assert ($s -and $s.State -eq 'Stopped' -and $s.StartMode -eq 'Disabled' -and $r.Start -eq 4 -and $r.Type -eq 16 -and $r.ImagePath -eq $bin) 'ACTUAL_SERVICE_CONFIGURATION_DRIFT'
-            $observed = $true
-          }
-        } finally {
-          if ((Test-Path -LiteralPath $svcReg) -or (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
-            & $sc delete $name | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'SERVICE_DELETE_FAILED' }
-          }
-          if (Test-Path -LiteralPath $reg) { Remove-Item -LiteralPath $reg -Recurse -Force }
-          if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
-          if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir }
-        }
-        for ($i=0; $i -lt 20 -and ((Test-Path -LiteralPath $svcReg) -or (Get-Service -Name $name -ErrorAction SilentlyContinue)); $i++) { Start-Sleep -Milliseconds 250 }
-        Assert ($observed -and (!(Test-Path -LiteralPath $dir)) -and (!(Test-Path -LiteralPath $reg)) -and (!(Test-Path -LiteralPath $svcReg)) -and (!(Get-Service -Name $name -ErrorAction SilentlyContinue))) 'CLEANUP_FAILED'
-        [ordered]@{scenario=$(if($interrupt){'interrupted-before-service'}else{'apply-and-cleanup'});actualWindowsObservation=$true;cleanupPassed=$true;serviceStarted=$false}
-      }
-      $a = Invoke-Probe $false
-      $b = Invoke-Probe $true
-      $os = Get-CimInstance Win32_OperatingSystem
-      [ordered]@{status='DISPOSABLE_WINDOWS_PROBE_PASS';runner='appveyor-hosted';image=$env:APPVEYOR_BUILD_WORKER_IMAGE;buildId=$env:APPVEYOR_BUILD_ID;jobId=$env:APPVEYOR_JOB_ID;os=$os.Caption;architecture=$env:PROCESSOR_ARCHITECTURE;commit=$env:APPVEYOR_REPO_COMMIT;cases=@($a,$b);cleanClientProof=$false;privateProjectCodeUsed=$false;vmRetirementAuthorized=$false} | ConvertTo-Json -Depth 5 -Compress
+          & $batch $vs $source
+          if ($LASTEXITCODE -ne 0) { throw 'NATIVE_COMPILE_OR_EXECUTION_FAILED' }
+          $exe = Join-Path $dir 'probe.exe'
+          $b = [IO.File]::ReadAllBytes($exe)
+          if ($b.Length -lt 256 -or $b[0] -ne 77 -or $b[1] -ne 90) { throw 'NOT_PE' }
+          $off = [BitConverter]::ToInt32($b,60)
+          if ($off -lt 64 -or $off -gt ($b.Length-26) -or [BitConverter]::ToUInt32($b,$off) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$off+4) -ne 0x8664 -or [BitConverter]::ToUInt16($b,$off+24) -ne 0x20b) { throw 'NOT_AMD64_PE32_PLUS' }
+          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        } finally { Pop-Location }
+      } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+      if (Test-Path -LiteralPath $dir) { throw 'CLEANUP_FAILED' }
+      [ordered]@{status='NATIVE_WINDOWS_COMPILER_PROBE_PASS';runner='appveyor-hosted';image=$env:APPVEYOR_BUILD_WORKER_IMAGE;buildId=$env:APPVEYOR_BUILD_ID;commit=$env:APPVEYOR_REPO_COMMIT;compiled=$true;executed=$true;amd64Pe32Plus=$true;executableSha256=$digest;cleanupPassed=$true;privateSourceUsed=$false} | ConvertTo-Json -Compress
 test: off
 deploy: off
